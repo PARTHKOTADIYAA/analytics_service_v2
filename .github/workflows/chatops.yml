@@ -1,0 +1,127 @@
+name: ChatOps Deploy
+
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  deploy:
+    # Only runs when you comment "/deploy <stage>" on a PR
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/deploy')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+
+    steps:
+      # 1. Parse the "/deploy dev" or "/deploy prod" command
+      - name: Parse Command
+        id: parse
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const body = context.payload.comment.body.trim();
+            const args = body.split(/\s+/);
+            if (args.length < 2) {
+              core.setFailed("❌ Usage: /deploy <stage>  (e.g. /deploy dev)");
+              return;
+            }
+            const stage = args[1].toLowerCase();
+            core.setOutput('stage', stage);
+            core.setOutput('stage_upper', stage.toUpperCase());
+
+      # 2. Checkout the PR branch
+      - name: Checkout PR Code
+        uses: actions/checkout@v3
+        with:
+          ref: refs/pull/${{ github.event.issue.number }}/head
+
+      # 3. AWS Credentials (access key per stage, stored as repo secrets)
+      #    Required secrets: AWS_ACCESS_KEY_DEV, AWS_SECRET_KEY_DEV, AWS_ACCOUNT_ID_DEV
+      #                      AWS_ACCESS_KEY_PROD, AWS_SECRET_KEY_PROD, AWS_ACCOUNT_ID_PROD
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets[format('AWS_ACCESS_KEY_{0}', steps.parse.outputs.stage_upper)] }}
+          aws-secret-access-key: ${{ secrets[format('AWS_SECRET_KEY_{0}', steps.parse.outputs.stage_upper)] }}
+          aws-region: ap-south-1
+
+      # 4. Python Setup
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # 5. Install Lambda dependencies targeting Linux x86_64
+      #    (Lambda runs on Linux even if you develop on Windows/Mac)
+      - name: Install Dependencies
+        working-directory: src/app
+        run: |
+          pip install \
+            --platform manylinux2014_x86_64 \
+            --target=dependencies \
+            --implementation cp \
+            --python-version 3.13 \
+            --only-binary=:all: \
+            --upgrade \
+            -r requirements.txt
+
+      # 6. Remove heavy AWS SDK (already available in Lambda runtime)
+      - name: Reduce Zip Size
+        working-directory: src/app/dependencies
+        run: |
+          rm -rf boto3 botocore
+          find . -type d -name "tests" -exec rm -rf {} +
+          find . -type d -name "__pycache__" -exec rm -rf {} +
+
+      # 7. Build lambda_function/ folder that Terraform will zip
+      - name: Prepare Lambda Folder
+        working-directory: src/app
+        run: python prepare.py
+
+      # 8. Terraform Setup
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: 1.5.0
+
+      # 9. Terraform Init — uses the shared S3 state bucket, scoped to this service
+      - name: Terraform Init
+        working-directory: .
+        run: |
+          terraform init \
+            -backend-config="bucket=terraform-state-git-${{ steps.parse.outputs.stage }}" \
+            -backend-config="key=analytics-service-${{ steps.parse.outputs.stage }}-terraform/state.tfstate" \
+            -backend-config="region=ap-south-1" \
+            -backend-config="dynamodb_table=terraform-lock-${{ steps.parse.outputs.stage }}"
+
+      # 10. Terraform Apply
+      #     Required secrets: DB_USER_DEV, DB_NAME_DEV (and PROD equivalents)
+      - name: Terraform Apply
+        working-directory: .
+        env:
+          TARGET_ACCOUNT_ID: ${{ secrets[format('AWS_ACCOUNT_ID_{0}', steps.parse.outputs.stage_upper)] }}
+          DB_USER: ${{ secrets[format('DB_USER_{0}', steps.parse.outputs.stage_upper)] }}
+          DB_NAME: ${{ secrets[format('DB_NAME_{0}', steps.parse.outputs.stage_upper)] }}
+        run: |
+          terraform apply -auto-approve \
+            -var="stage=${{ steps.parse.outputs.stage }}" \
+            -var="account_id=$TARGET_ACCOUNT_ID" \
+            -var="db_username=$DB_USER" \
+            -var="db_name=$DB_NAME"
+
+      # 11. Comment result back on the PR
+      - name: Notify
+        if: always()
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const status = '${{ job.status }}';
+            const emoji = status === 'success' ? '✅' : '❌';
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `${emoji} **Deployment to ${{ steps.parse.outputs.stage }} ${status.toUpperCase()}!**`
+            })

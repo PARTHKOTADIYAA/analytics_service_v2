@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.py_env/
+venv/
+.venv/
+src/app/dependencies/
+src/app/lambda_function/
+src/app/lambda-function.zip
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl
+crash.log
+
+# Env / secrets
+.env
+*.pem
+terraform.tfvars
+
+# OS
+.DS_Store
+Thumbs.db
